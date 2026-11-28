@@ -12,6 +12,18 @@ pub enum Pulse {
     Limit,
 }
 
+/// Actuator waveform and pulse count for a strength setting.
+pub fn pattern(strength: &str, pulse: Pulse) -> (i32, i32) {
+    match (strength, pulse) {
+        ("light", Pulse::Tick) => (3, 1),
+        ("medium", Pulse::Tick) => (4, 1),
+        (_, Pulse::Tick) => (6, 1),
+        // At Strong a tick already uses the strongest waveform, so the limit doubles it.
+        ("strong", Pulse::Limit) => (6, 2),
+        (_, Pulse::Limit) => (6, 1),
+    }
+}
+
 #[derive(Default)]
 pub struct Detents {
     at_limit: bool,
@@ -85,6 +97,18 @@ mod tests {
         assert_eq!(d.step(0.98, 1.0, 0.02), Some(Pulse::Limit));
         let mut low = Detents::default();
         assert_eq!(low.step(0.01, 0.0, -0.01), Some(Pulse::Limit));
+    }
+
+    #[test]
+    fn strengths_get_stronger_and_limits_stay_distinct() {
+        let ticks: Vec<_> = ["light", "medium", "strong"]
+            .iter()
+            .map(|s| pattern(s, Pulse::Tick).0)
+            .collect();
+        assert_eq!(ticks, [3, 4, 6]);
+        for strength in ["light", "medium", "strong"] {
+            assert_ne!(pattern(strength, Pulse::Tick), pattern(strength, Pulse::Limit));
+        }
     }
 
     #[test]

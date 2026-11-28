@@ -6,6 +6,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <dispatch/dispatch.h>
 typedef struct { float x,y; } MTPoint;
 typedef struct { MTPoint position,velocity; } Readout;
 typedef struct { int frame; double time; int id,state,u1,u2; Readout normalized; float size; int zero; float angle,major,minor; Readout mm; int z[2]; float u3; } Finger;
@@ -41,11 +42,22 @@ static void replace_actuator(void *device) {
     pthread_mutex_unlock(&haptic_lock);
     if(old) { if(actuator_close) actuator_close(old); CFRelease(old); }
 }
-// strong: 0 for a notch tick, 1 for the 0%/100% bump. Returns -1 without an actuator.
-int edge_haptic(int strong) {
+static int actuate(int pattern) {
     pthread_mutex_lock(&haptic_lock);
-    int code=actuator ? actuator_actuate(actuator,strong?6:3,0,0.0f,2.0f) : -1;
+    int code=actuator ? actuator_actuate(actuator,pattern,0,0.0f,2.0f) : -1;
     pthread_mutex_unlock(&haptic_lock);
+    return code;
+}
+// pattern: actuator waveform id (3 light, 4 medium, 6 strong). repeats: 1 or 2;
+// a second pulse follows 45 ms later without blocking the touch callback.
+// Returns -1 without an actuator.
+int edge_haptic(int pattern, int repeats) {
+    if(pattern<1 || pattern>16) return -5;
+    int code=actuate(pattern);
+    if(code==0 && repeats>1)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,45*NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),
+                       ^{ actuate(pattern); });
     return code;
 }
 static int frame(void *device,Finger *f,int n,double t,int index) {

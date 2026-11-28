@@ -7,6 +7,9 @@ fn default_modifier() -> bool {
 fn default_on() -> bool {
     true
 }
+fn default_haptic_strength() -> String {
+    "strong".into()
+}
 /// What a swipe adjusts: the volume edge, or brightness on the opposite edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -29,6 +32,9 @@ pub struct Settings {
     pub brightness: bool,
     #[serde(default = "default_on")]
     pub haptics: bool,
+    /// "light", "medium" or "strong".
+    #[serde(default = "default_haptic_strength")]
+    pub haptic_strength: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -42,6 +48,7 @@ impl Default for Settings {
             excluded_apps: Vec::new(),
             brightness: true,
             haptics: true,
+            haptic_strength: default_haptic_strength(),
         }
     }
 }
@@ -55,6 +62,7 @@ impl Settings {
     }
     pub fn valid(&self) -> bool {
         ["left", "right"].contains(&self.edge.as_str())
+            && ["light", "medium", "strong"].contains(&self.haptic_strength.as_str())
             && self.width.is_finite()
             && (0.03..=0.20).contains(&self.width)
             && self.sensitivity.is_finite()
@@ -405,7 +413,12 @@ mod tests {
         )
         .unwrap();
         assert!(!s.require_modifier && s.excluded_apps.is_empty());
-        assert!(s.brightness && s.haptics);
+        assert!(s.brightness && s.haptics && s.haptic_strength == "strong");
+        assert!(!Settings {
+            haptic_strength: "extreme".into(),
+            ..Settings::default()
+        }
+        .valid());
         let both: Settings = serde_json::from_str(
             r#"{"enabled":false,"edge":"both","width":0.08,"sensitivity":1,"inverted":false}"#,
         )

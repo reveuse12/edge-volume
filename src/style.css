@@ -7,3 +7,4 @@
 
 .safety{margin-bottom:20px}.safety select{width:100%;padding:10px;background:#19291f;color:#cddbd2;border:1px solid #3a5143;border-radius:8px;margin:10px 0}.safety .preview{margin:6px 0}.exclusions{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}.exclusions button{padding:8px;border:1px solid #3a5143;border-radius:8px;color:#cddbd2;background:#19291f}
 .edge.bright{background:#e8c56e33;border-color:#e8c56e55}progress.bright::-webkit-progress-value{background:#e8c56e}
+.haptic-hint{margin:-14px 0 22px}

@@ -44,7 +44,7 @@ extern "C" {
     fn edge_running_apps() -> *mut std::ffi::c_char;
     fn edge_free_string(value: *mut std::ffi::c_char);
     fn edge_show_system_hud(image: i32, level: f32, fade_ms: u32, display: u32) -> i32;
-    fn edge_haptic(strong: i32) -> i32;
+    fn edge_haptic(pattern: i32, repeats: i32) -> i32;
     fn edge_haptic_system(strong: i32);
     fn edge_brightness(value: *mut f32, display: *mut u32) -> i32;
     fn edge_adjust_brightness(delta: f32, display: *mut u32, before: *mut f32, after: *mut f32)
@@ -317,12 +317,37 @@ fn haptic_feedback(e: &mut Engine, before: f32, after: f32, delta: f32) {
         return;
     }
     if let Some(pulse) = e.detents.step(before, after, delta) {
-        let strong = i32::from(pulse == Pulse::Limit);
-        // Prefer the trackpad actuator (works in the background); fall back to AppKit.
-        if unsafe { edge_haptic(strong) } != 0 {
-            unsafe { edge_haptic_system(strong) };
-        }
+        play_haptic(&e.status.settings.haptic_strength, pulse);
     }
+}
+#[cfg(target_os = "macos")]
+fn play_haptic(strength: &str, pulse: Pulse) {
+    let (pattern, repeats) = haptics::pattern(strength, pulse);
+    // Prefer the trackpad actuator (works in the background); fall back to AppKit.
+    if unsafe { edge_haptic(pattern, repeats) } != 0 {
+        let strong = i32::from(pulse == Pulse::Limit || strength == "strong");
+        unsafe { edge_haptic_system(strong) };
+    }
+}
+// Plays one step tick at the saved strength so it can be felt while clicking.
+#[tauri::command]
+fn preview_haptic() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let strength = ENGINE
+            .get()
+            .unwrap()
+            .lock()
+            .map_err(|_| "Engine unavailable")?
+            .status
+            .settings
+            .haptic_strength
+            .clone();
+        play_haptic(&strength, Pulse::Tick);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("Haptics are available on macOS only".into())
 }
 #[cfg(target_os = "macos")]
 fn adjust_volume(e: &mut Engine, delta: f32) {
@@ -762,7 +787,8 @@ fn main() {
             get_feedback,
             test_windows_volume,
             get_running_apps,
-            reconnect_trackpad
+            reconnect_trackpad,
+            preview_haptic
         ])
         .run(tauri::generate_context!())
         .expect("Could not start EdgeVolume");
