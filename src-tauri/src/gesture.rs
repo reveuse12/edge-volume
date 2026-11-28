@@ -4,9 +4,22 @@ use std::time::Duration;
 fn default_modifier() -> bool {
     false
 }
+fn default_on() -> bool {
+    true
+}
+fn default_haptic_strength() -> String {
+    "strong".into()
+}
+/// What a swipe adjusts: the volume edge, or brightness on the opposite edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Volume,
+    Brightness,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub enabled: bool,
+    /// The volume edge: "left" or "right". Brightness uses the other edge.
     pub edge: String,
     pub width: f32,
     pub sensitivity: f32,
@@ -15,6 +28,13 @@ pub struct Settings {
     pub require_modifier: bool,
     #[serde(default)]
     pub excluded_apps: Vec<String>,
+    #[serde(default = "default_on")]
+    pub brightness: bool,
+    #[serde(default = "default_on")]
+    pub haptics: bool,
+    /// "light", "medium" or "strong".
+    #[serde(default = "default_haptic_strength")]
+    pub haptic_strength: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -26,12 +46,23 @@ impl Default for Settings {
             inverted: false,
             require_modifier: false,
             excluded_apps: Vec::new(),
+            brightness: true,
+            haptics: true,
+            haptic_strength: default_haptic_strength(),
         }
     }
 }
 impl Settings {
+    /// Older versions allowed volume on "both" edges; the left edge is now brightness.
+    pub fn migrate(mut self) -> Self {
+        if self.edge == "both" {
+            self.edge = "right".into();
+        }
+        self
+    }
     pub fn valid(&self) -> bool {
-        ["left", "right", "both"].contains(&self.edge.as_str())
+        ["left", "right"].contains(&self.edge.as_str())
+            && ["light", "medium", "strong"].contains(&self.haptic_strength.as_str())
             && self.width.is_finite()
             && (0.03..=0.20).contains(&self.width)
             && self.sensitivity.is_finite()
@@ -62,6 +93,7 @@ pub struct Gesture {
     previous_y: f32,
     last: Option<Duration>,
     left: bool,
+    target: Option<Target>,
     active: bool,
     rejected: bool,
     rejection: Option<&'static str>,
@@ -80,14 +112,18 @@ impl Gesture {
     }
     pub fn hint(&self) -> &'static str {
         self.rejection.unwrap_or(if self.active {
-            "Adjusting volume"
+            if self.target == Some(Target::Brightness) {
+                "Adjusting brightness"
+            } else {
+                "Adjusting volume"
+            }
         } else if self.contact.is_some() {
-            "Slide vertically to adjust volume"
+            "Slide vertically to adjust"
         } else {
             "Start one finger inside the selected edge"
         })
     }
-    pub fn feed(&mut self, s: &Settings, t: Touch) -> Option<f32> {
+    pub fn feed(&mut self, s: &Settings, t: Touch) -> Option<(Target, f32)> {
         if t.count == 0 {
             self.reset();
             return None;
@@ -122,14 +158,20 @@ impl Gesture {
             return None;
         }
         if self.contact.is_none() {
-            let left = s.edge != "right" && t.x <= s.width;
-            let right = s.edge != "left" && t.x >= 1.0 - s.width;
-            if !left && !right {
+            let left = t.x <= s.width;
+            let right = t.x >= 1.0 - s.width;
+            let volume_left = s.edge == "left";
+            let target = if (left && volume_left) || (right && !volume_left) {
+                Target::Volume
+            } else if (left || right) && s.brightness {
+                Target::Brightness
+            } else {
                 self.reject("Start inside the selected edge; lift all fingers and retry");
                 return None;
-            }
+            };
             self.contact = Some(t.id);
             self.left = left;
+            self.target = Some(target);
             self.origin_x = t.x;
             self.origin_y = t.y;
             self.previous_y = t.y;
@@ -161,7 +203,8 @@ impl Gesture {
         // Bound changes by elapsed time, not frame frequency. No catch-up jump.
         let seconds = elapsed.flatten().unwrap_or_default().as_secs_f32().min(0.1);
         let limit = 0.6 * seconds;
-        Some((step * s.sensitivity).clamp(-limit, limit) * if s.inverted { -1.0 } else { 1.0 })
+        let delta = (step * s.sensitivity).clamp(-limit, limit) * if s.inverted { -1.0 } else { 1.0 };
+        self.target.map(|target| (target, delta))
     }
 }
 #[cfg(test)]
@@ -183,6 +226,19 @@ mod tests {
         ms: u64,
         key: bool,
     ) -> Option<f32> {
+        target(g, s, n, id, x, y, ms, key).map(|(_, delta)| delta)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn target(
+        g: &mut Gesture,
+        s: &Settings,
+        n: i32,
+        id: i32,
+        x: f32,
+        y: f32,
+        ms: u64,
+        key: bool,
+    ) -> Option<(Target, f32)> {
         g.feed(
             s,
             Touch {
@@ -249,12 +305,12 @@ mod tests {
         assert_eq!(frame(&mut g, &s, 1, 1, 0.94, 0.4, 32, false), None);
     }
     #[test]
-    fn left_right_and_both_share_safety_rules() {
-        for (edge, x) in [
-            ("left", 0.02),
-            ("right", 0.98),
-            ("both", 0.02),
-            ("both", 0.98),
+    fn volume_edge_and_brightness_edge_share_safety_rules() {
+        for (edge, x, expected) in [
+            ("right", 0.98, Target::Volume),
+            ("right", 0.02, Target::Brightness),
+            ("left", 0.02, Target::Volume),
+            ("left", 0.98, Target::Brightness),
         ] {
             let s = Settings {
                 edge: edge.into(),
@@ -262,8 +318,21 @@ mod tests {
             };
             let mut g = Gesture::default();
             arm(&mut g, &s, x);
-            assert!(frame(&mut g, &s, 1, 1, x, 0.35, 216, true).is_some());
+            let (got, delta) = target(&mut g, &s, 1, 1, x, 0.35, 216, true).unwrap();
+            assert_eq!(got, expected);
+            assert!(delta > 0.0);
+            assert_eq!(g.hint(), if expected == Target::Volume { "Adjusting volume" } else { "Adjusting brightness" });
         }
+    }
+    #[test]
+    fn brightness_edge_can_be_turned_off() {
+        let s = Settings {
+            brightness: false,
+            ..settings()
+        };
+        let mut g = Gesture::default();
+        arm(&mut g, &s, 0.02);
+        assert_eq!(frame(&mut g, &s, 1, 1, 0.02, 0.35, 216, true), None);
     }
     #[test]
     fn cannot_enter_from_middle() {
@@ -299,10 +368,7 @@ mod tests {
     #[test]
     fn cannot_switch_edges_or_move_sideways() {
         for x in [0.5, 0.02, 0.9] {
-            let s = Settings {
-                edge: "both".into(),
-                ..settings()
-            };
+            let s = settings();
             let mut g = Gesture::default();
             arm(&mut g, &s, 0.98);
             assert_eq!(frame(&mut g, &s, 1, 1, x, 0.35, 216, true), None);
@@ -347,6 +413,19 @@ mod tests {
         )
         .unwrap();
         assert!(!s.require_modifier && s.excluded_apps.is_empty());
+        assert!(s.brightness && s.haptics && s.haptic_strength == "strong");
+        assert!(!Settings {
+            haptic_strength: "extreme".into(),
+            ..Settings::default()
+        }
+        .valid());
+        let both: Settings = serde_json::from_str(
+            r#"{"enabled":false,"edge":"both","width":0.08,"sensitivity":1,"inverted":false}"#,
+        )
+        .unwrap();
+        assert!(!both.valid());
+        let both = both.migrate();
+        assert!(both.valid() && both.edge == "right");
         let mut g = Gesture::default();
         g.cancel();
         assert_eq!(frame(&mut g, &s, 1, 1, 0.98, 0.3, 0, true), None);

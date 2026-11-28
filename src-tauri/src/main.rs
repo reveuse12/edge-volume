@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod gesture;
+mod haptics;
 mod instance;
 mod recovery;
 #[cfg(target_os = "macos")]
-use gesture::Touch;
+use gesture::{Target, Touch};
+#[cfg(target_os = "macos")]
+use haptics::Pulse;
+use haptics::Detents;
 use gesture::{Gesture, Settings};
 use recovery::AudioGuard;
 use serde::Serialize;
@@ -39,7 +43,12 @@ extern "C" {
     );
     fn edge_running_apps() -> *mut std::ffi::c_char;
     fn edge_free_string(value: *mut std::ffi::c_char);
-    fn edge_show_overlay(volume: f32, label: *const std::ffi::c_char, visible: i32);
+    fn edge_show_system_hud(image: i32, level: f32, fade_ms: u32, display: u32) -> i32;
+    fn edge_haptic(pattern: i32, repeats: i32) -> i32;
+    fn edge_haptic_system(strong: i32);
+    fn edge_brightness(value: *mut f32, display: *mut u32) -> i32;
+    fn edge_adjust_brightness(delta: f32, display: *mut u32, before: *mut f32, after: *mut f32)
+        -> i32;
 }
 #[cfg(target_os = "windows")]
 extern "C" {
@@ -66,6 +75,7 @@ struct Status {
     diagnostics: Option<WindowsDiagnostics>,
     input: String,
     volume: Option<f32>,
+    brightness: Option<f32>,
     muted: Option<bool>,
     audio_available: bool,
     pause_reason: Option<String>,
@@ -81,7 +91,17 @@ struct Engine {
     status: Status,
     gesture: Gesture,
     path: PathBuf,
+    // Drives the Windows webview indicator; macOS uses the system popup.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     feedback_until: Option<Instant>,
+    // Last system popup request (image, filled steps, time), to avoid flooding it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    hud_shown: Option<(i32, u32, Instant)>,
+    // Haptic notch state for the current swipe.
+    detents: Detents,
+    // Display a brightness swipe is bound to (0 until the swipe starts adjusting).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    brightness_display: u32,
     started: Instant,
     audio: AudioGuard,
     front_app: Option<(String, String)>,
@@ -123,6 +143,8 @@ impl Engine {
         }
         self.feedback_until = None;
         self.status.feedback = None;
+        self.detents.reset();
+        self.brightness_display = 0;
     }
 }
 fn refresh_audio(e: &mut Engine) {
@@ -265,6 +287,125 @@ fn volume(write: Option<f32>) -> Result<f32, String> {
         Err("This platform is not supported.".into())
     }
 }
+// macOS OSD graphics for the system popup.
+#[cfg(target_os = "macos")]
+const HUD_BRIGHTNESS: i32 = 1;
+#[cfg(target_os = "macos")]
+const HUD_SPEAKER: i32 = 3;
+#[cfg(target_os = "macos")]
+const HUD_MUTED: i32 = 4;
+// Shows the native macOS popup (the one the volume/brightness keys show).
+// display 0 means the display under the pointer.
+#[cfg(target_os = "macos")]
+fn show_system_hud(image: i32, level: f32, fade_ms: u32, display: u32) -> bool {
+    unsafe { edge_show_system_hud(image, level, fade_ms, display) == 0 }
+}
+// Refreshes the popup on every visible step, and periodically so it stays up at a limit.
+#[cfg(target_os = "macos")]
+fn update_hud(e: &mut Engine, image: i32, level: f32, display: u32) {
+    let steps = (level * 64.0).round() as u32;
+    if e.hud_shown.is_none_or(|(shown, at_steps, at)| {
+        (shown, at_steps) != (image, steps) || at.elapsed() >= Duration::from_millis(250)
+    }) {
+        show_system_hud(image, level, 1000, display);
+        e.hud_shown = Some((image, steps, Instant::now()));
+    }
+}
+#[cfg(target_os = "macos")]
+fn haptic_feedback(e: &mut Engine, before: f32, after: f32, delta: f32) {
+    if !e.status.settings.haptics {
+        return;
+    }
+    if let Some(pulse) = e.detents.step(before, after, delta) {
+        play_haptic(&e.status.settings.haptic_strength, pulse);
+    }
+}
+#[cfg(target_os = "macos")]
+fn play_haptic(strength: &str, pulse: Pulse) {
+    let (pattern, repeats) = haptics::pattern(strength, pulse);
+    // Prefer the trackpad actuator (works in the background); fall back to AppKit.
+    if unsafe { edge_haptic(pattern, repeats) } != 0 {
+        let strong = i32::from(pulse == Pulse::Limit || strength == "strong");
+        unsafe { edge_haptic_system(strong) };
+    }
+}
+// Plays one step tick at the saved strength so it can be felt while clicking.
+#[tauri::command]
+fn preview_haptic() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let strength = ENGINE
+            .get()
+            .unwrap()
+            .lock()
+            .map_err(|_| "Engine unavailable")?
+            .status
+            .settings
+            .haptic_strength
+            .clone();
+        play_haptic(&strength, Pulse::Tick);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("Haptics are available on macOS only".into())
+}
+#[cfg(target_os = "macos")]
+fn adjust_volume(e: &mut Engine, delta: f32) {
+    let (mut before, mut after, mut muted) = (0.0, 0.0, -1);
+    let code =
+        unsafe { edge_adjust_volume(delta, e.audio.device, &mut before, &mut after, &mut muted) };
+    if code != 0 || !after.is_finite() || !(0.0..=1.0).contains(&after) {
+        e.cancel();
+        refresh_audio(e);
+        e.status.error = Some(format!(
+            "Volume adjustment interrupted (code {code}). Lift your finger and try again."
+        ));
+        return;
+    }
+    let change = after - before;
+    e.status.volume = Some(after);
+    e.status.muted = (muted >= 0).then_some(muted != 0);
+    e.status.error = None;
+    let label = if muted == 1 {
+        "Muted"
+    } else if change > 0.00001 {
+        "Increasing"
+    } else if change < -0.00001 {
+        "Decreasing"
+    } else if after >= 0.999 {
+        "Maximum volume"
+    } else if after <= 0.001 {
+        "Minimum volume"
+    } else {
+        "Volume unchanged"
+    };
+    e.status.feedback = Some(Feedback {
+        volume: after,
+        change,
+        label: label.into(),
+    });
+    e.feedback_until = Some(Instant::now() + Duration::from_millis(1400));
+    haptic_feedback(e, before, after, delta);
+    update_hud(e, if muted == 1 { HUD_MUTED } else { HUD_SPEAKER }, after, 0);
+}
+#[cfg(target_os = "macos")]
+fn adjust_brightness(e: &mut Engine, delta: f32) {
+    let (mut before, mut after) = (0.0, 0.0);
+    let mut display = e.brightness_display;
+    let code = unsafe { edge_adjust_brightness(delta, &mut display, &mut before, &mut after) };
+    if code != 0 || !after.is_finite() || !(0.0..=1.0).contains(&after) {
+        e.cancel();
+        e.status.error = Some(format!(
+            "Brightness can't be adjusted on this display (code {code}). Lift your finger and try again."
+        ));
+        return;
+    }
+    e.brightness_display = display;
+    e.status.brightness = Some(after);
+    e.status.error = None;
+    haptic_feedback(e, before, after, delta);
+    update_hud(e, HUD_BRIGHTNESS, after, display);
+}
 #[cfg(target_os = "macos")]
 extern "C" fn contact(count: i32, id: i32, x: f32, y: f32) {
     if let Some(engine) = ENGINE.get() {
@@ -283,6 +424,8 @@ extern "C" fn contact(count: i32, id: i32, x: f32, y: f32) {
             e.status.frames += 1;
             if count == 0 {
                 e.gesture.reset();
+                e.detents.reset();
+                e.brightness_display = 0;
                 return;
             }
             if e.pause_reason().is_some() {
@@ -292,7 +435,7 @@ extern "C" fn contact(count: i32, id: i32, x: f32, y: f32) {
             let settings = e.status.settings.clone();
             let at = e.started.elapsed();
             let modifier = unsafe { edge_option_down() != 0 };
-            if let Some(delta) = e.gesture.feed(
+            if let Some((target, delta)) = e.gesture.feed(
                 &settings,
                 Touch {
                     count,
@@ -306,39 +449,10 @@ extern "C" fn contact(count: i32, id: i32, x: f32, y: f32) {
                 if delta.abs() < 0.0001 {
                     return;
                 }
-                let (mut before, mut after, mut muted) = (0.0, 0.0, -1);
-                let code = unsafe {
-                    edge_adjust_volume(delta, e.audio.device, &mut before, &mut after, &mut muted)
-                };
-                if code != 0 || !after.is_finite() || !(0.0..=1.0).contains(&after) {
-                    e.cancel();
-                    refresh_audio(&mut e);
-                    e.status.error=Some(format!("Volume adjustment interrupted (code {code}). Lift your finger and try again."));
-                    return;
+                match target {
+                    Target::Volume => adjust_volume(&mut e, delta),
+                    Target::Brightness => adjust_brightness(&mut e, delta),
                 }
-                let change = after - before;
-                e.status.volume = Some(after);
-                e.status.muted = (muted >= 0).then_some(muted != 0);
-                e.status.error = None;
-                let label = if muted == 1 {
-                    "Muted"
-                } else if change > 0.00001 {
-                    "Increasing"
-                } else if change < -0.00001 {
-                    "Decreasing"
-                } else if after >= 0.999 {
-                    "Maximum volume"
-                } else if after <= 0.001 {
-                    "Minimum volume"
-                } else {
-                    "Volume unchanged"
-                };
-                e.status.feedback = Some(Feedback {
-                    volume: after,
-                    change,
-                    label: label.into(),
-                });
-                e.feedback_until = Some(Instant::now() + Duration::from_millis(1400));
             }
         }
     }
@@ -351,6 +465,12 @@ fn get_status() -> Result<Status, String> {
         .lock()
         .map_err(|_| "Engine unavailable")?;
     refresh_audio(&mut e);
+    #[cfg(target_os = "macos")]
+    {
+        let (mut value, mut display) = (0.0f32, 0u32);
+        let code = unsafe { edge_brightness(&mut value, &mut display) };
+        e.status.brightness = (code == 0 && (0.0..=1.0).contains(&value)).then_some(value);
+    }
     #[cfg(target_os = "windows")]
     {
         let (mut devices, mut reports, mut listener) = (0, 0, 0);
@@ -422,6 +542,15 @@ fn preview_feedback() -> Result<(), String> {
         label: "Current volume".into(),
     });
     e.feedback_until = Some(Instant::now() + Duration::from_secs(5));
+    #[cfg(target_os = "macos")]
+    if !show_system_hud(
+        if e.status.muted == Some(true) { HUD_MUTED } else { HUD_SPEAKER },
+        v,
+        2500,
+        0,
+    ) {
+        return Err("The macOS volume popup is unavailable on this system".into());
+    }
     Ok(())
 }
 #[tauri::command]
@@ -469,6 +598,7 @@ fn main() {
             let mut settings = std::fs::read(&path)
                 .ok()
                 .and_then(|v| serde_json::from_slice::<Settings>(&v).ok())
+                .map(Settings::migrate)
                 .filter(Settings::valid)
                 .unwrap_or_default();
             // Explicit enable on each launch while the private input adapter is experimental.
@@ -481,6 +611,7 @@ fn main() {
                         diagnostics: None,
                         input: "Starting".into(),
                         volume: None,
+                        brightness: None,
                         muted: None,
                         audio_available: false,
                         pause_reason: None,
@@ -495,6 +626,9 @@ fn main() {
                     gesture: Gesture::default(),
                     path,
                     feedback_until: None,
+                    hud_shown: None,
+                    detents: Detents::default(),
+                    brightness_display: 0,
                     started: Instant::now(),
                     audio: AudioGuard::default(),
                     front_app: None,
@@ -567,8 +701,10 @@ fn main() {
                 .get_webview_window("overlay")
                 .ok_or("Overlay window missing")?;
             overlay.set_ignore_cursor_events(true)?;
+            #[cfg(not(target_os = "macos"))]
             let handle = app.handle().clone();
             std::thread::spawn(move || {
+                #[cfg(not(target_os = "macos"))]
                 let mut shown = false;
                 let mut ticks = 0u32;
                 loop {
@@ -603,66 +739,37 @@ fn main() {
                             refresh_audio(&mut e);
                         }
                     }
-                    let (visible, feedback) = ENGINE
-                        .get()
-                        .and_then(|e| e.lock().ok())
-                        .map(|e| {
-                            (
-                                e.feedback_until.is_some_and(|t| Instant::now() < t),
-                                e.status.feedback.clone(),
-                            )
-                        })
-                        .unwrap_or((false, None));
-                    // Native macOS HUD also refreshes its value during a gesture;
-                    // it never relies on a hidden/background WebView rendering.
-                    if !visible && !shown {
-                        continue;
-                    }
+                    // macOS shows the system popup directly from the gesture callback.
                     #[cfg(not(target_os = "macos"))]
-                    if visible == shown {
-                        continue;
-                    }
-                    shown = visible;
-                    let app = handle.clone();
-                    let _ = handle.run_on_main_thread(move || {
-                        #[cfg(target_os = "macos")]
-                        {
-                            let _ = app;
-                            if let Some(feedback) = feedback {
-                                if let Ok(label) = std::ffi::CString::new(feedback.label) {
-                                    unsafe {
-                                        edge_show_overlay(
-                                            feedback.volume,
-                                            label.as_ptr(),
-                                            i32::from(visible),
-                                        );
+                    {
+                        let visible = ENGINE.get().and_then(|e| e.lock().ok()).is_some_and(|e| {
+                            e.feedback_until.is_some_and(|t| Instant::now() < t)
+                        });
+                        if visible == shown {
+                            continue;
+                        }
+                        shown = visible;
+                        let app = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            if let Some(w) = app.get_webview_window("overlay") {
+                                if visible {
+                                    if let Ok(Some(m)) = w.current_monitor() {
+                                        let scale = m.scale_factor();
+                                        let x = m.position().x as f64 / scale
+                                            + m.size().width as f64 / scale
+                                            - 310.0;
+                                        let y = m.position().y as f64 / scale
+                                            + m.size().height as f64 / scale
+                                            - 150.0;
+                                        let _ = w.set_position(tauri::LogicalPosition::new(x, y));
                                     }
-                                }
-                            } else {
-                                unsafe {
-                                    edge_show_overlay(0.0, c"Current volume".as_ptr(), 0);
+                                    let _ = w.show();
+                                } else {
+                                    let _ = w.hide();
                                 }
                             }
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        if let Some(w) = app.get_webview_window("overlay") {
-                            if visible {
-                                if let Ok(Some(m)) = w.current_monitor() {
-                                    let scale = m.scale_factor();
-                                    let x = m.position().x as f64 / scale
-                                        + m.size().width as f64 / scale
-                                        - 310.0;
-                                    let y = m.position().y as f64 / scale
-                                        + m.size().height as f64 / scale
-                                        - 150.0;
-                                    let _ = w.set_position(tauri::LogicalPosition::new(x, y));
-                                }
-                                let _ = w.show();
-                            } else {
-                                let _ = w.hide();
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
             });
             Ok(())
@@ -680,7 +787,8 @@ fn main() {
             get_feedback,
             test_windows_volume,
             get_running_apps,
-            reconnect_trackpad
+            reconnect_trackpad,
+            preview_haptic
         ])
         .run(tauri::generate_context!())
         .expect("Could not start EdgeVolume");
