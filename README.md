@@ -22,7 +22,7 @@ EdgeVolume is an experimental desktop utility built with **Tauri 2, Rust, React,
 
 ![EdgeVolume Mac preferences showing the Enable gestures button, a highlighted right trackpad edge, edge selection, width, sensitivity, and reverse direction controls](docs/images/preferences.jpg)
 
-The green strip marks the active part of the **physical trackpad**. Choose **Left**, **Right**, or **Both**, adjust **Edge width** if the strip feels too narrow, and adjust **Sensitivity** to change how quickly volume moves. The screenshot shows gestures paused; click **Enable gestures** to start.
+The green strip marks the volume part of the **physical trackpad** and the amber strip marks brightness. Choose **Left** or **Right** for volume (brightness takes the other edge), adjust **Edge width** if the strip feels too narrow, and adjust **Sensitivity** to change how quickly volume moves. The screenshot shows gestures paused; click **Enable gestures** to start.
 
 ## For laptop users: the easiest way to use it
 
@@ -78,7 +78,8 @@ See [the Windows read-only probe and tester checklist](docs/windows-development.
 
 ## Features
 
-- Choose the left edge, right edge, or both edges.
+- Control volume on one edge (right by default) and display brightness on the other.
+- Feel a light haptic tick at each step while dragging, and a firmer bump at 0% or 100%.
 - Adjust the active strip width from 3% to 20% of the trackpad surface.
 - Set gesture sensitivity and reverse the volume direction.
 - See volume changes in the standard macOS volume popup, including the muted speaker when output is muted.
@@ -111,7 +112,7 @@ This launches the native desktop app and its development frontend. Running `npm 
 
 ### Use the gesture
 
-1. Open preferences and choose an active edge. The default is the rightmost 8% of the trackpad.
+1. Open preferences and choose the volume edge. The default is the rightmost 8% of the trackpad for volume and the leftmost 8% for brightness.
 2. Click **Enable gestures**. Gestures start paused on each launch while the input adapter is experimental.
 3. Place one finger inside the highlighted strip and slide vertically. Up increases volume; down decreases it, unless direction is reversed.
 4. Lift your finger to finish. The macOS volume popup fades about a second after the last adjustment.
@@ -119,6 +120,14 @@ This launches the native desktop app and its development frontend. Running `npm 
 A normal edge swipe needs no keyboard key or stationary hold. **Require Option key** is an optional extra safeguard. Starting outside the strip, sideways movement, multiple fingers, releasing Option when required, interrupted active input, changing fingers, or a large coordinate jump cancels the gesture until all fingers lift. Volume changes are limited to 60 percentage points per second. Preferences show why a touch was rejected.
 
 **Closing preferences keeps EdgeVolume running in the menu bar.** Choose **Quit EdgeVolume** from its menu to exit.
+
+## Brightness and haptics
+
+On macOS, the edge opposite the volume edge adjusts display brightness, showing the standard macOS brightness popup. It adjusts the display under the cursor when that display supports it (the built-in display and supported Apple displays), otherwise the built-in display. A swipe stays on the display where it started. Turn this off with **Brightness on the … edge** in preferences.
+
+With **Haptic feedback while dragging** on (the default), the Force Touch trackpad gives a light tick at each of the 16 steps shown in the popup and a firmer bump when you reach 0% or 100%. EdgeVolume drives the trackpad's haptic actuator through the private `MultitouchSupport` framework so it works while other apps are in front, and falls back to AppKit haptics if the actuator is unavailable.
+
+Brightness uses the private `DisplayServices` framework, the same one the brightness keys use. Like the touch input, it can break in a future macOS update. Settings from older versions that used **Both** edges for volume move to volume on the right and brightness on the left.
 
 ## Volume indicator
 

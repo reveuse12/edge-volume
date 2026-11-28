@@ -35,19 +35,80 @@ static CGDirectDisplayID pointer_display(void) {
 }
 // image: OSD graphic id (1 brightness, 3 speaker, 4 muted speaker).
 // level: 0...1, shown with 64 steps (quarter chiclets, as Shift+Option keys do).
+// display: 0 for the display under the pointer.
 // Returns 0 when the request was queued, -1 when the system popup is unavailable.
-int edge_show_system_hud(int image, float level, unsigned int fade_ms) {
+int edge_show_system_hud(int image, float level, unsigned int fade_ms, unsigned int display) {
     id manager = osd_manager();
     if (!manager) return -1;
+    CGDirectDisplayID target = display ? display : pointer_display();
     unsigned int filled = (unsigned int)lroundf(fminf(1, fmaxf(0, isfinite(level) ? level : 0)) * 64);
     dispatch_async(dispatch_get_main_queue(), ^{
         typedef void (*Show)(id, SEL, long long, CGDirectDisplayID, unsigned int, unsigned int,
                              unsigned int, unsigned int, BOOL);
         SEL show = @selector(showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:);
-        ((Show)[manager methodForSelector:show])(manager, show, image, pointer_display(), 0x1f4,
+        ((Show)[manager methodForSelector:show])(manager, show, image, target, 0x1f4,
                                                  fade_ms, filled, 64, NO);
     });
     return 0;
+}
+
+// Display brightness through DisplayServices (private), the API the brightness
+// keys use. Works for the built-in display and Apple displays that support it.
+static int (*get_brightness)(CGDirectDisplayID, float *);
+static int (*set_brightness)(CGDirectDisplayID, float);
+static bool (*can_change_brightness)(CGDirectDisplayID);
+static bool brightness_api(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *lib = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
+        if (!lib) return;
+        get_brightness = dlsym(lib, "DisplayServicesGetBrightness");
+        set_brightness = dlsym(lib, "DisplayServicesSetBrightness");
+        can_change_brightness = dlsym(lib, "DisplayServicesCanChangeBrightness");
+    });
+    return get_brightness && set_brightness && can_change_brightness;
+}
+// Prefer the display under the pointer, then the built-in display.
+static CGDirectDisplayID brightness_display(void) {
+    CGDirectDisplayID pointer = pointer_display();
+    if (can_change_brightness(pointer)) return pointer;
+    CGDirectDisplayID displays[16]; uint32_t count = 0;
+    if (CGGetActiveDisplayList(16, displays, &count) == kCGErrorSuccess)
+        for (uint32_t i = 0; i < count; i++)
+            if (CGDisplayIsBuiltin(displays[i]) && can_change_brightness(displays[i])) return displays[i];
+    return 0;
+}
+// Reads the brightness of the display a gesture would adjust. Returns 0 on success.
+int edge_brightness(float *value, unsigned int *display) {
+    if (!brightness_api()) return -1;
+    CGDirectDisplayID d = brightness_display();
+    *display = d;
+    if (!d) return -2;
+    int code = get_brightness(d, value);
+    return code ? code : (isfinite(*value) ? 0 : -5);
+}
+// *display == 0 picks a display and writes it back so a whole swipe stays on one
+// display; a non-zero *display that can no longer change brightness fails.
+int edge_adjust_brightness(float delta, unsigned int *display, float *before, float *after) {
+    if (!brightness_api()) return -1;
+    if (!isfinite(delta)) return -5;
+    CGDirectDisplayID d = *display ? *display : brightness_display();
+    if (!d || !can_change_brightness(d)) return -2;
+    *display = d;
+    int code = get_brightness(d, before);
+    if (code) return code;
+    if (!isfinite(*before)) return -5;
+    code = set_brightness(d, fminf(1, fmaxf(0, *before + delta)));
+    if (code) return code;
+    return get_brightness(d, after);
+}
+// Fallback when the trackpad actuator is unavailable. Runs on the main thread.
+void edge_haptic_system(int strong) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSHapticFeedbackManager defaultPerformer]
+            performFeedbackPattern:strong ? NSHapticFeedbackPatternLevelChange : NSHapticFeedbackPatternAlignment
+                  performanceTime:NSHapticFeedbackPerformanceTimeNow];
+    });
 }
 
 // Lifecycle notifications are delivered on the AppKit main queue. Modifier
