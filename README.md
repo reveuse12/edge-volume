@@ -4,7 +4,7 @@
 
 Control your Mac's system volume by sliding one finger along the **physical edge of its trackpad**, wherever the cursor is on screen.
 
-EdgeVolume is an experimental desktop utility built with **Tauri 2, Rust, React, and TypeScript**. A small floating indicator shows the current volume and whether it is increasing or decreasing.
+EdgeVolume is an experimental desktop utility built with **Tauri 2, Rust, React, and TypeScript**. On macOS, volume changes show the standard macOS volume popup, the same one the keyboard volume keys show.
 
 > **Platform status:** The macOS prototype is implemented and has been tested on an Apple Silicon Mac. Windows development has started: source builds include audio controls and read-only touchpad diagnostics. Windows physical edge gestures are not implemented or hardware-validated yet.
 
@@ -81,9 +81,8 @@ See [the Windows read-only probe and tester checklist](docs/windows-development.
 - Choose the left edge, right edge, or both edges.
 - Adjust the active strip width from 3% to 20% of the trackpad surface.
 - Set gesture sensitivity and reverse the volume direction.
-- See the actual output volume percentage in a floating, click-through indicator.
-- Get Increasing, Decreasing, Maximum volume, Muted, or Volume unchanged feedback.
-- Preview the indicator without changing volume.
+- See volume changes in the standard macOS volume popup, including the muted speaker when output is muted.
+- Preview the popup without changing volume.
 - View live trackpad contact positions and input frame counts in preferences.
 - Save edge and sensitivity settings between launches.
 - Open preferences, pause gestures, or quit from the menu bar.
@@ -115,7 +114,7 @@ This launches the native desktop app and its development frontend. Running `npm 
 1. Open preferences and choose an active edge. The default is the rightmost 8% of the trackpad.
 2. Click **Enable gestures**. Gestures start paused on each launch while the input adapter is experimental.
 3. Place one finger inside the highlighted strip and slide vertically. Up increases volume; down decreases it, unless direction is reversed.
-4. Lift your finger to finish. The volume indicator disappears 1.4 seconds after the last adjustment.
+4. Lift your finger to finish. The macOS volume popup fades about a second after the last adjustment.
 
 A normal edge swipe needs no keyboard key or stationary hold. **Require Option key** is an optional extra safeguard. Starting outside the strip, sideways movement, multiple fingers, releasing Option when required, interrupted active input, changing fingers, or a large coordinate jump cancels the gesture until all fingers lift. Volume changes are limited to 60 percentage points per second. Preferences show why a touch was rejected.
 
@@ -123,9 +122,11 @@ A normal edge swipe needs no keyboard key or stationary hold. **Require Option k
 
 ## Volume indicator
 
-The indicator appears near the lower-right corner of the display associated with its window. On macOS a native nonactivating panel draws the indicator directly, independently of the preferences WebView. It is configured to join desktop Spaces and other apps' fullscreen Spaces, stay visible when EdgeVolume is inactive, and display above ordinary app windows. It follows the display containing the cursor. It stays above ordinary windows, does not take keyboard focus, and ignores clicks. It reads volume back from the audio device after adjustments, so the percentage reflects the reported output level.
+On macOS, EdgeVolume shows the system's own volume popup, the one the keyboard volume keys show, on the display under the cursor. It asks the macOS OSD service (the private `OSD.framework`) to draw it directly, so no Accessibility permission is needed and no key presses are simulated. Volume is still set precisely through CoreAudio, and the popup shows the level read back from the device in 64 steps (the same quarter-step precision as Shift+Option+volume keys). If a future macOS removes the service, volume control keeps working without a popup.
 
-Click **Preview volume indicator** in preferences to show your current volume for five seconds without changing it.
+Click **Preview volume popup** in preferences to show your current volume without changing it.
+
+The Windows development build still uses EdgeVolume's own floating indicator in the lower-right corner.
 
 ## Build and check
 
@@ -168,7 +169,7 @@ Physical trackpad contacts
     → macOS native input adapter
     → Rust edge gesture state machine
     → CoreAudio default output volume
-    → React preferences and floating indicator
+    → macOS system volume popup and React preferences
 ```
 
 The macOS adapter dynamically loads Apple's private `MultitouchSupport` framework to receive normalized finger coordinates. Ordinary cursor or scroll events cannot identify the physical trackpad edge.
@@ -181,13 +182,13 @@ Settings are stored in Tauri's application configuration directory as `settings.
 
 | Path | Purpose |
 | --- | --- |
-| `src/main.tsx` | Preferences and volume indicator UI |
+| `src/main.tsx` | Preferences UI and the Windows volume indicator |
 | `src/style.css` | UI styling |
 | `src-tauri/src/gesture.rs` | Gesture recognition and tests |
 | `src-tauri/src/main.rs` | Desktop lifecycle, settings, commands, tray, and indicator |
 | `src-tauri/native/mac.c` | macOS physical contact and CoreAudio adapters |
 | `src-tauri/native/windows.cpp` | Windows endpoint audio and background HID diagnostics |
-| `src-tauri/native/overlay.m` | macOS cross-app and fullscreen overlay behavior |
+| `src-tauri/native/overlay.m` | macOS system volume popup and system/app-switch notifications |
 | `tools/windows-probe.cpp` | Read-only Windows hardware diagnostic |
 | `tools/mac-probe.c` | Read-only hardware diagnostic |
 | `PRD_ Cross-Platform Trackpad Edge Volume Control.md` | Requirements and implementation clarifications |

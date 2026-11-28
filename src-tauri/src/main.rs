@@ -39,7 +39,7 @@ extern "C" {
     );
     fn edge_running_apps() -> *mut std::ffi::c_char;
     fn edge_free_string(value: *mut std::ffi::c_char);
-    fn edge_show_overlay(volume: f32, label: *const std::ffi::c_char, visible: i32);
+    fn edge_show_system_hud(image: i32, level: f32, fade_ms: u32) -> i32;
 }
 #[cfg(target_os = "windows")]
 extern "C" {
@@ -81,7 +81,12 @@ struct Engine {
     status: Status,
     gesture: Gesture,
     path: PathBuf,
+    // Drives the Windows webview indicator; macOS uses the system popup.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     feedback_until: Option<Instant>,
+    // Last system popup request (filled steps, muted, time), to avoid flooding it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    hud_shown: Option<(u32, bool, Instant)>,
     started: Instant,
     audio: AudioGuard,
     front_app: Option<(String, String)>,
@@ -265,6 +270,11 @@ fn volume(write: Option<f32>) -> Result<f32, String> {
         Err("This platform is not supported.".into())
     }
 }
+// Shows the native macOS volume popup (the one the volume keys show).
+#[cfg(target_os = "macos")]
+fn show_system_hud(volume: f32, muted: bool, fade_ms: u32) -> bool {
+    unsafe { edge_show_system_hud(if muted { 4 } else { 3 }, volume, fade_ms) == 0 }
+}
 #[cfg(target_os = "macos")]
 extern "C" fn contact(count: i32, id: i32, x: f32, y: f32) {
     if let Some(engine) = ENGINE.get() {
@@ -339,6 +349,14 @@ extern "C" fn contact(count: i32, id: i32, x: f32, y: f32) {
                     label: label.into(),
                 });
                 e.feedback_until = Some(Instant::now() + Duration::from_millis(1400));
+                let key = ((after * 64.0).round() as u32, muted == 1);
+                // Refresh on every visible step, and periodically so it stays up at a limit.
+                if e.hud_shown.is_none_or(|(steps, m, at)| {
+                    (steps, m) != key || at.elapsed() >= Duration::from_millis(250)
+                }) {
+                    show_system_hud(after, key.1, 1000);
+                    e.hud_shown = Some((key.0, key.1, Instant::now()));
+                }
             }
         }
     }
@@ -422,6 +440,10 @@ fn preview_feedback() -> Result<(), String> {
         label: "Current volume".into(),
     });
     e.feedback_until = Some(Instant::now() + Duration::from_secs(5));
+    #[cfg(target_os = "macos")]
+    if !show_system_hud(v, e.status.muted == Some(true), 2500) {
+        return Err("The macOS volume popup is unavailable on this system".into());
+    }
     Ok(())
 }
 #[tauri::command]
@@ -495,6 +517,7 @@ fn main() {
                     gesture: Gesture::default(),
                     path,
                     feedback_until: None,
+                    hud_shown: None,
                     started: Instant::now(),
                     audio: AudioGuard::default(),
                     front_app: None,
@@ -567,8 +590,10 @@ fn main() {
                 .get_webview_window("overlay")
                 .ok_or("Overlay window missing")?;
             overlay.set_ignore_cursor_events(true)?;
+            #[cfg(not(target_os = "macos"))]
             let handle = app.handle().clone();
             std::thread::spawn(move || {
+                #[cfg(not(target_os = "macos"))]
                 let mut shown = false;
                 let mut ticks = 0u32;
                 loop {
@@ -603,66 +628,37 @@ fn main() {
                             refresh_audio(&mut e);
                         }
                     }
-                    let (visible, feedback) = ENGINE
-                        .get()
-                        .and_then(|e| e.lock().ok())
-                        .map(|e| {
-                            (
-                                e.feedback_until.is_some_and(|t| Instant::now() < t),
-                                e.status.feedback.clone(),
-                            )
-                        })
-                        .unwrap_or((false, None));
-                    // Native macOS HUD also refreshes its value during a gesture;
-                    // it never relies on a hidden/background WebView rendering.
-                    if !visible && !shown {
-                        continue;
-                    }
+                    // macOS shows the system popup directly from the gesture callback.
                     #[cfg(not(target_os = "macos"))]
-                    if visible == shown {
-                        continue;
-                    }
-                    shown = visible;
-                    let app = handle.clone();
-                    let _ = handle.run_on_main_thread(move || {
-                        #[cfg(target_os = "macos")]
-                        {
-                            let _ = app;
-                            if let Some(feedback) = feedback {
-                                if let Ok(label) = std::ffi::CString::new(feedback.label) {
-                                    unsafe {
-                                        edge_show_overlay(
-                                            feedback.volume,
-                                            label.as_ptr(),
-                                            i32::from(visible),
-                                        );
+                    {
+                        let visible = ENGINE.get().and_then(|e| e.lock().ok()).is_some_and(|e| {
+                            e.feedback_until.is_some_and(|t| Instant::now() < t)
+                        });
+                        if visible == shown {
+                            continue;
+                        }
+                        shown = visible;
+                        let app = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            if let Some(w) = app.get_webview_window("overlay") {
+                                if visible {
+                                    if let Ok(Some(m)) = w.current_monitor() {
+                                        let scale = m.scale_factor();
+                                        let x = m.position().x as f64 / scale
+                                            + m.size().width as f64 / scale
+                                            - 310.0;
+                                        let y = m.position().y as f64 / scale
+                                            + m.size().height as f64 / scale
+                                            - 150.0;
+                                        let _ = w.set_position(tauri::LogicalPosition::new(x, y));
                                     }
-                                }
-                            } else {
-                                unsafe {
-                                    edge_show_overlay(0.0, c"Current volume".as_ptr(), 0);
+                                    let _ = w.show();
+                                } else {
+                                    let _ = w.hide();
                                 }
                             }
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        if let Some(w) = app.get_webview_window("overlay") {
-                            if visible {
-                                if let Ok(Some(m)) = w.current_monitor() {
-                                    let scale = m.scale_factor();
-                                    let x = m.position().x as f64 / scale
-                                        + m.size().width as f64 / scale
-                                        - 310.0;
-                                    let y = m.position().y as f64 / scale
-                                        + m.size().height as f64 / scale
-                                        - 150.0;
-                                    let _ = w.set_position(tauri::LogicalPosition::new(x, y));
-                                }
-                                let _ = w.show();
-                            } else {
-                                let _ = w.hide();
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
             });
             Ok(())
